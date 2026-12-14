@@ -1,4 +1,5 @@
-pykrx
-pandas
-numpy
-pandas-ta
+pykrx==1.2.10
+pandas==2.3.3
+numpy==2.2.6
+pandas-ta==0.4.71b0
+requests==2.34.2
