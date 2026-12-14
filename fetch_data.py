@@ -11,12 +11,27 @@
 
 import json
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pandas_ta as ta
 import requests
-from pykrx import stock
+
+try:
+    from pykrx import stock
+except Exception as e:
+    # pykrx 1.2.x는 import 시점에 KRX 로그인을 시도한다. KRX 서버가 JSON이 아닌
+    # 응답(점검/차단 페이지 등)을 주면 로그인 코드에서 예외가 발생해 스크립트 전체가
+    # 시작도 못 하고 죽는다. 개별 종목 일봉은 로그인 없이도 조회되므로, 자격 증명을
+    # 비우고 다시 import해서 로그인 없는 모드로라도 수집을 계속한다.
+    # (ETF 등 로그인이 필요한 조회는 종목별 예외 처리 + 이전 데이터 유지로 방어)
+    print(f"WARN pykrx import 실패({e}) - KRX 로그인 없이 재시도합니다.")
+    os.environ.pop("KRX_ID", None)
+    os.environ.pop("KRX_PW", None)
+    for _name in [n for n in sys.modules if n == "pykrx" or n.startswith("pykrx.")]:
+        del sys.modules[_name]
+    from pykrx import stock
 
 CODES_FILE = "top30_codes.json"
 OUTPUT_FILE = "data.json"
@@ -286,6 +301,21 @@ def fetch_stock_entry(code, name, start_str, end_str):
     }
 
 
+def load_previous_entries():
+    """이전 data.json에서 종목별 결과를 읽어 둔다. 수집에 실패한 종목은
+    error 스텁으로 덮어쓰지 않고 이전 값을 유지하기 위함이다."""
+    previous = {}
+    try:
+        with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for entry in data.get("stocks", []) + data.get("extra_stocks", []):
+            if "error" not in entry and entry.get("code"):
+                previous[entry["code"]] = entry
+    except Exception:
+        pass
+    return previous
+
+
 def main():
     now_kst = datetime.now(KST)
     is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"  # 수동 실행(Run workflow)은 시간과 무관하게 항상 실행
@@ -294,6 +324,7 @@ def main():
         return
 
     codes = get_top30_codes()
+    previous = load_previous_entries()
 
     end = datetime.now(KST)  # 작업 시작 시각. 데이터 조회 종료일 + 화면에 표시할 "기준 시각"으로 재사용
     start = end - timedelta(days=HISTORY_DAYS)
@@ -336,8 +367,12 @@ def main():
             })
             print(f"OK  {name}({code})")
         except Exception as e:
-            results.append({"code": code, "name": name, "error": str(e)})
-            print(f"FAIL {name}({code}): {e}")
+            if code in previous:
+                results.append({**previous[code], "stale": True})
+                print(f"FAIL {name}({code}): {e} -> 이전 데이터 유지")
+            else:
+                results.append({"code": code, "name": name, "error": str(e)})
+                print(f"FAIL {name}({code}): {e}")
 
     top30_codes_set = {item["code"] for item in codes}
     extra_results = []
@@ -352,8 +387,12 @@ def main():
                 extra_results.append(fetch_stock_entry(code, name, start_str, end_str))
                 print(f"OK  (추가종목) {name}({code})")
             except Exception as e:
-                extra_results.append({"code": code, "name": name, "error": str(e)})
-                print(f"FAIL (추가종목) {name}({code}): {e}")
+                if code in previous:
+                    extra_results.append({**previous[code], "stale": True})
+                    print(f"FAIL (추가종목) {name}({code}): {e} -> 이전 데이터 유지")
+                else:
+                    extra_results.append({"code": code, "name": name, "error": str(e)})
+                    print(f"FAIL (추가종목) {name}({code}): {e}")
 
     # 시간외 단일가 + 실시간 등락률 보강: pykrx의 전일 종가 오류를 네이버 실시간 값으로 덮어쓴다.
     all_codes = [r["code"] for r in results if "error" not in r] + [r["code"] for r in extra_results if "error" not in r]
